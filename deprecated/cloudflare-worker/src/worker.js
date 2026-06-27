@@ -19,34 +19,50 @@ const MAX_REDIRECTS = 5
 
 export default {
   async fetch(request, env, ctx) {
-    // Check cache first
     const cache = caches.default
-    let cached = await cache.match(request)
-    if (cached) {
-      return cached
+
+    try {
+      const cached = await cache.match(request)
+      if (cached) {
+        return cached
+      }
+    } catch (err) {
+      console.error("Cache lookup failed:", err)
     }
 
-    const url = new URL(request.url)
+    let url
+    try {
+      url = new URL(request.url)
+    } catch (err) {
+      console.error("Malformed request URL:", request.url, err)
+      return new Response("Bad Request: malformed URL", { status: 400 })
+    }
+
     const path = url.pathname
 
     let response
 
-    // --- RULE 1: Docusaurus prefixes ---
-    if (DOCUSAURUS_PREFIX_RE.test(path)) {
-      const upstreamPath = `/docusaurus${path}`
-      response = await fetchFromUpstream(upstreamPath, request)
+    try {
+      // --- RULE 1: Docusaurus prefixes ---
+      if (DOCUSAURUS_PREFIX_RE.test(path)) {
+        const upstreamPath = `/docusaurus${path}`
+        response = await fetchFromUpstream(upstreamPath, request)
 
-    // --- RULE 2: Default: Try Jekyll first, fallback to Docusaurus ---
-    } else {
-      const jekyllPath = `/jekyll${path}`
-      let jekyllRes = await fetchFromUpstream(jekyllPath, request)
-
-      if (jekyllRes.status === 404) {
-        const docusaurusPath = `/docusaurus${path}`
-        response = await fetchFromUpstream(docusaurusPath, request)
+      // --- RULE 2: Default: Try Jekyll first, fallback to Docusaurus ---
       } else {
-        response = jekyllRes
+        const jekyllPath = `/jekyll${path}`
+        let jekyllRes = await fetchFromUpstream(jekyllPath, request)
+
+        if (jekyllRes.status === 404) {
+          const docusaurusPath = `/docusaurus${path}`
+          response = await fetchFromUpstream(docusaurusPath, request)
+        } else {
+          response = jekyllRes
+        }
       }
+    } catch (err) {
+      console.error("Proxy error for", request.method, request.url, err)
+      return new Response("Bad Gateway: upstream fetch failed", { status: 502 })
     }
 
     // --- Add cache-control headers ---
@@ -64,7 +80,11 @@ export default {
     })
 
     // Save to CF edge cache
-    ctx.waitUntil(cache.put(request, finalRes.clone()))
+    ctx.waitUntil(
+      cache.put(request, finalRes.clone()).catch((err) => {
+        console.error("Cache put failed:", err)
+      })
+    )
 
     return finalRes
   },
@@ -73,8 +93,7 @@ export default {
 /**
  * Fetch from GitHub Pages with redirect-following
  */
-async function fetchFromUpstream(pathname, request) {
-  const original = new URL(request.url)
+function fetchFromUpstream(pathname, request) {
   const upstreamUrl = new URL(request.url)
 
   upstreamUrl.hostname = ORIGIN_HOST
@@ -91,12 +110,17 @@ async function fetchWithRedirects(url, request, maxRedirects) {
   let count = 0
 
   while (true) {
-    const res = await fetch(current.toString(), {
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
-      redirect: "manual",
-    })
+    let res
+    try {
+      res = await fetch(current.toString(), {
+        method: request.method,
+        headers: request.headers,
+        redirect: "manual",
+      })
+    } catch (err) {
+      console.error("Upstream fetch failed for", current.toString(), err)
+      throw err
+    }
 
     const status = res.status
     if (![301, 302, 303, 307, 308].includes(status)) {
@@ -111,7 +135,13 @@ async function fetchWithRedirects(url, request, maxRedirects) {
       return new Response("Too many redirects", { status: 508 })
     }
 
-    const next = new URL(loc, current)
+    let next
+    try {
+      next = new URL(loc, current)
+    } catch (err) {
+      console.error("Malformed redirect Location header:", loc, err)
+      return new Response("Bad Gateway: malformed upstream redirect", { status: 502 })
+    }
     next.hostname = ORIGIN_HOST
 
     current = next
