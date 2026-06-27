@@ -56,7 +56,6 @@ export default {
       `public, max-age=${CACHE_TTL_SECONDS}, stale-while-revalidate=${CACHE_STALE_SECONDS}`
     )
     headers.set("X-Cache", "MISS")
-    headers.set("X-Proxy-By", "wechaty.js.org-cloudflare-worker")
 
     const finalRes = new Response(response.body, {
       status: response.status,

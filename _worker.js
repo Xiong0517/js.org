@@ -1,20 +1,53 @@
 const DOCUSAURUS_PREFIX_RE = /^\/(docs|press|qrcode|search|img|css|js)(\/.*)?$/;
 const ORIGIN_HOST = "wechaty.github.io";
+const ALLOWED_HOSTS = ["wechaty.js.org", "wechaty-js-org.pages.dev"];
 const MAX_REDIRECTS = 5;
+
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+};
+
+function addSecurityHeaders(response) {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+    headers.set(key, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 export default {
   async fetch(request, env, ctx) {
-    // Wrangler dev sometimes calls fetch with undefined request
     if (!request || !request.url) {
       return new Response("Warmup OK", { status: 200 });
     }
 
     const url = new URL(request.url);
+
+    // Validate the host to prevent open-proxy abuse
+    if (
+      !ALLOWED_HOSTS.some(
+        (h) => url.hostname === h || url.hostname.endsWith(`.${h}`)
+      ) &&
+      !url.hostname.endsWith(".pages.dev")
+    ) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
     const path = url.pathname;
 
     // ---- Rule 1: Docusaurus ----
     if (DOCUSAURUS_PREFIX_RE.test(path)) {
-      return fetchWithRedirects(makeUpstream(request, `/docusaurus${path}`), request);
+      return addSecurityHeaders(
+        await fetchWithRedirects(makeUpstream(request, `/docusaurus${path}`), request)
+      );
     }
 
     // ---- Rule 2: Jekyll → fallback ----
@@ -22,11 +55,13 @@ export default {
     const jekyllRes = await fetchWithRedirects(jekyllUrl, request);
 
     if (jekyllRes.status !== 404) {
-      return jekyllRes;
+      return addSecurityHeaders(jekyllRes);
     }
 
     // ---- Fallback ----
-    return fetchWithRedirects(makeUpstream(request, `/docusaurus${path}`), request);
+    return addSecurityHeaders(
+      await fetchWithRedirects(makeUpstream(request, `/docusaurus${path}`), request)
+    );
   }
 };
 
@@ -57,7 +92,17 @@ async function fetchWithRedirects(url, request, maxRedirects = MAX_REDIRECTS) {
     if (!loc) return res;
     if (count >= maxRedirects) return new Response("Too many redirects", { status: 508 });
 
-    const next = new URL(loc, current);
+    let next;
+    try {
+      next = new URL(loc, current);
+    } catch {
+      return new Response("Bad redirect", { status: 502 });
+    }
+
+    // Only follow redirects that stay within the expected origin
+    if (next.protocol !== "https:" && next.protocol !== "http:") {
+      return new Response("Bad redirect", { status: 502 });
+    }
     next.hostname = ORIGIN_HOST;
     current = next;
     count++;
